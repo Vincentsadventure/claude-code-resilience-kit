@@ -2,68 +2,72 @@
 
 **When your AI coding assistant becomes mission-critical infrastructure, treat it like infrastructure.**
 
-![incident comic](assets/claude-incident-comic.png)
+![incident comic](assets/claude-incident-comic-en.png)
 
 A battle-tested toolkit born from a real incident (2026-08-12): a memory-plugin failure silently **blocked every prompt** in Claude Code / Claude Desktop, and the "fix" (reinstall) wiped the desktop conversation index. This kit makes sure neither can happen again.
 
 - 🛡️ **Fail-open guard** — the claude-mem plugin's synchronous hooks can `exit 2` and block all your prompts; this patches them to fail open (memory degrades gracefully instead of taking you down)
-- 🐤 **End-to-end canary** — every 4 hours, a real `claude -p ping` walks the whole chain (CLI → hooks → auth → API); failures trigger auto-repair, then a Windows toast + desktop alert file
+- 🐤 **End-to-end canary** — every 4 hours, a real `claude -p ping` walks the whole chain (CLI → hooks → auth → API); failures trigger auto-repair first, then a Windows toast + desktop alert file
 - 💾 **Daily asset backup** — transcripts, memory DB, skills, and settings mirrored to OneDrive (credentials always excluded)
 - 🗂️ **Sidebar index restore** — two ways to get your Desktop conversation list back after a reinstall
 
-Docs are in Traditional Chinese (the incident happened in Chinese); the scripts' logic is language-neutral.
+中文版說明：[README.zh-TW.md](README.zh-TW.md) · The first-hand incident docs in `docs/` are in Traditional Chinese; the scripts' logic is language-neutral and all commands are shown below.
 
 ---
 
-## 事件是什麼？
+## What happened
 
-某天早上，Claude Code 的每一個 prompt 都被擋下：
+One morning, Claude Desktop refused to launch. Falling back to the CLI, every prompt came back with:
 
 ```
 UserPromptSubmit operation blocked by hook:
 claude-mem worker unreachable for 44 consecutive hooks.
 ```
 
-追根究柢是三個故障疊在一起：
+Three failures had stacked on top of each other:
 
-1. **殭屍 socket**：記憶外掛的 worker 死了，但它 spawn 的 `chroma-mcp.exe` 繼承了監聽 socket，把 port 37777 卡死 → 新 worker 永遠起不來
-2. **fail-closed 的 hook 設計**：外掛的同步 hook 失敗時 `exit 2`，Claude Code 把它解讀為「阻擋操作」→ 磁碟上的失敗計數器永不歸零 → 無限期封鎖所有 prompt
-3. **重裝的代價**：重裝 Desktop 修好了 app，卻清掉側欄對話索引（索引與 transcripts 是分開存放的）
+1. **Zombie socket** — the memory plugin's worker process died, but the `chroma-mcp.exe` child it had spawned inherited the listening socket, wedging port 37777 in `LISTENING` while refusing connections. Every new worker saw "port already in use" and refused to start.
+2. **Fail-closed hook design** — the plugin's synchronous hooks `exit 2` on failure, which Claude Code interprets as "block this operation". The failure counter lives **on disk**, so it never resets while the worker is down → every prompt is blocked indefinitely.
+3. **The cost of reinstalling** — reinstalling Desktop fixed the app but wiped the sidebar conversation index (the index and the transcripts are stored separately).
 
-反編譯 `worker-service.cjs` 後發現 hook 其實有**兩條**阻擋路徑：
+Decompiling `worker-service.cjs` revealed the hook actually has **two** blocking paths:
 
-| 路徑 | 觸發 | 特性 |
+| Path | Trigger | Behavior |
 |---|---|---|
-| A | worker 連不上，累積達門檻（預設 3 次） | 計數器存磁碟，worker 不恢復就**永久封鎖** |
-| B | 任何非網路類例外（更新 bug、DB 損壞、auth 4xx） | **第一次就擋**，完全不受門檻控制 |
+| A | Worker unreachable, cumulative failures reach threshold (default 3) | Counter persists on disk — **permanent lockout** until the worker recovers |
+| B | Any non-network exception (update bug, DB corruption, auth 4xx) | **Blocks on the first occurrence**, completely ignores the threshold |
 
-只調高門檻擋不住路徑 B——所以需要 hook 層級的 fail-open 修補。
+Raising the threshold alone cannot stop path B — hence the hook-level fail-open patch.
 
-完整故事：[docs/INCIDENT-worker-blocked-2026-08-12.md](docs/INCIDENT-worker-blocked-2026-08-12.md) ·
-完整方案：[docs/SOLUTION-desktop-resilience-2026-08-12.md](docs/SOLUTION-desktop-resilience-2026-08-12.md)
+Full story: [docs/INCIDENT-worker-blocked-2026-08-12.md](docs/INCIDENT-worker-blocked-2026-08-12.md) ·
+Full solution: [docs/SOLUTION-desktop-resilience-2026-08-12.md](docs/SOLUTION-desktop-resilience-2026-08-12.md) (both in Traditional Chinese)
 
-## 架構：防護 → 偵測 → 修復 → 備份 → 還原
+## Architecture: protect → detect → repair → back up → restore
 
 ```
-┌─────────────────────────────────────────────────────────┐
-│  ClaudeMem-Guard（每小時）        Guard-ClaudeMem.ps1    │
-│  L1 門檻拉高（封路徑A）  L2 hook fail-open（封A+B）      │
-│  L3 計數器歸零           L4 殭屍進程樹清理+worker重啟    │
-│  L5 側欄索引備份         L6 掃描其他外掛的同步 hook      │
-├─────────────────────────────────────────────────────────┤
-│  ClaudeCode-Canary（每4小時）     Canary-ClaudeCode.ps1  │
-│  claude -p ping 實測整條鏈 → 失敗自動跑 Guard → 重試     │
-│  → 仍失敗：Windows 通知 + 桌面 CLAUDE-ALERT.txt          │
-├─────────────────────────────────────────────────────────┤
-│  ClaudeCode-Backup（每日）        Backup-ClaudeAssets.ps1│
-│  transcripts / 記憶DB / skills / 設定 → OneDrive 鏡像    │
-│  憑證一律排除                                            │
-└─────────────────────────────────────────────────────────┘
+┌──────────────────────────────────────────────────────────────┐
+│  ClaudeMem-Guard (hourly)              Guard-ClaudeMem.ps1   │
+│  L1 raise fail threshold (path A)                            │
+│  L2 patch hooks to fail-open (paths A+B)                     │
+│  L3 reset the on-disk failure counter                        │
+│  L4 kill zombie process tree + restart worker                │
+│  L5 back up the sidebar conversation index                   │
+│  L6 scan for sync hooks from other plugins (report-only)     │
+├──────────────────────────────────────────────────────────────┤
+│  ClaudeCode-Canary (every 4 hours)   Canary-ClaudeCode.ps1   │
+│  claude -p ping through the full chain → on failure, run     │
+│  Guard and retry → still failing: Windows toast +            │
+│  CLAUDE-ALERT.txt on the desktop (auto-removed on recovery)  │
+├──────────────────────────────────────────────────────────────┤
+│  ClaudeCode-Backup (daily)          Backup-ClaudeAssets.ps1  │
+│  transcripts / memory DB / skills / settings → OneDrive      │
+│  mirror; credentials are always excluded                     │
+└──────────────────────────────────────────────────────────────┘
 ```
 
-## 安裝
+## Install
 
-前置：Windows 10/11、PowerShell 5.1+、[Claude Code](https://claude.com/claude-code) CLI、（選用）[claude-mem](https://github.com/thedotmack/claude-mem) 外掛
+Prerequisites: Windows 10/11, PowerShell 5.1+, the [Claude Code](https://claude.com/claude-code) CLI, and (optionally) the [claude-mem](https://github.com/thedotmack/claude-mem) plugin.
 
 ```powershell
 git clone https://github.com/Vincentsadventure/claude-code-resilience-kit.git
@@ -71,45 +75,45 @@ cd claude-code-resilience-kit
 powershell -ExecutionPolicy Bypass -File .\Install-Tasks.ps1
 ```
 
-`Install-Tasks.ps1` 會：
-1. 複製腳本到 `%USERPROFILE%\.claude-mem\` 與 `%USERPROFILE%\.claude\scripts\`
-2. 註冊三個 Windows 排程任務（Guard 每小時、Canary 每 4 小時、Backup 每日 12:30）
-3. 立即跑一次 Guard 完成初始防護
+`Install-Tasks.ps1` will:
+1. Copy the scripts into `%USERPROFILE%\.claude-mem\` and `%USERPROFILE%\.claude\scripts\`
+2. Register three Windows scheduled tasks (Guard hourly, Canary every 4 hours, Backup daily at 12:30)
+3. Run Guard once immediately to apply the initial protection
 
-隨時體檢（只檢查、不修改）：
+Health check any time (read-only, changes nothing):
 
 ```powershell
 powershell -File "$env:USERPROFILE\.claude-mem\Guard-ClaudeMem.ps1" -Verify
 ```
 
-## 重裝 Desktop 後還原對話列表
+## Restoring the conversation list after a Desktop reinstall
 
 ```powershell
-# 首選：從 L5 備份 byte-exact 還原（含標題），Desktop 關閉時執行
+# Preferred: byte-exact restore from the L5 backup (titles included). Run with Desktop closed.
 powershell -File "$env:USERPROFILE\.claude\scripts\restore-desktop-index-from-backup.ps1"
 
-# 保底：備份全滅時，從 transcripts 重建索引
+# Fallback: rebuild the index from transcripts when no backup survived
 powershell -File "$env:USERPROFILE\.claude\scripts\restore-desktop-sessions.ps1" -Apply
 ```
 
-> Desktop 會自行整理索引（保留約 3 週、重新產生標題）— 這是正常行為。
-> 對話「內容」永遠在 `~/.claude/projects/`，不會因重裝消失。
+> Desktop curates its index while running (keeps ~3 weeks, regenerates titles) — that's normal behavior.
+> Your conversation **content** always lives in `~/.claude/projects/` and survives any reinstall.
 
-## 已驗證環境
+## Verified environment
 
-| 元件 | 版本 |
+| Component | Versions |
 |---|---|
 | Claude Code CLI | 2.1.221–2.1.228 |
 | Claude Desktop (Windows) | 1.25927.0–1.28929.0 |
 | claude-mem | 13.12.0–13.15.0 |
-| PowerShell | 5.1（排程）+ 7.x（互動） |
+| PowerShell | 5.1 (scheduled tasks) + 7.x (interactive) |
 
-## 誠實的邊界
+## Honest limits
 
-- L2 修補在外掛更新後有最長 1 小時的空窗（watchdog 週期）；L1 不受更新影響
-- 其他外掛的同步 hook 只「回報」不自動修補——別人的阻擋可能是刻意設計（L6）
-- Anthropic 服務中斷、帳號問題、Desktop 更新器本身的 bug，本地防護到不了
-- 腳本假設預設安裝路徑；客製環境請調整各腳本開頭的變數
+- After a plugin update, the L2 patch has a gap of up to 1 hour (the watchdog cycle); L1 is unaffected by updates
+- Sync hooks from *other* plugins are reported, never auto-patched — someone else's blocking may be by design (L6)
+- Anthropic service outages, account issues, and bugs in the Desktop updater itself are beyond local protection
+- Scripts assume default install paths; adjust the variables at the top of each script for custom setups
 
 ## License
 
