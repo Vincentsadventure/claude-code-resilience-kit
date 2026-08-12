@@ -2,6 +2,8 @@
 
 **When your AI coding assistant becomes mission-critical infrastructure, treat it like infrastructure.**
 
+![incident comic](assets/claude-incident-comic.png)
+
 A battle-tested toolkit born from a real incident (2026-08-12): a memory-plugin failure silently **blocked every prompt** in Claude Code / Claude Desktop, and the "fix" (reinstall) wiped the desktop conversation index. This kit makes sure neither can happen again.
 
 - 🛡️ **Fail-open guard** — the claude-mem plugin's synchronous hooks can `exit 2` and block all your prompts; this patches them to fail open (memory degrades gracefully instead of taking you down)
