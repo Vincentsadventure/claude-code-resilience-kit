@@ -1,48 +1,48 @@
 # Claude Code Resilience Kit
 
-**When your AI coding assistant becomes mission-critical infrastructure, treat it like infrastructure.**
+An AI assistant that sits in your daily pipeline is infrastructure, whether you planned for that or not.
 
 ![incident comic](assets/claude-incident-comic-en.png)
 
-A battle-tested toolkit born from a real incident (2026-08-12): a memory-plugin failure silently **blocked every prompt** in Claude Code / Claude Desktop, and the "fix" (reinstall) wiped the desktop conversation index. This kit makes sure neither can happen again.
+I built this after a morning where Claude Desktop wouldn't launch, the CLI blocked every prompt I typed, and the reinstall that fixed both also deleted my conversation index. The kit is the setup I now run so that none of this can happen twice:
 
-- 🛡️ **Fail-open guard** — the claude-mem plugin's synchronous hooks can `exit 2` and block all your prompts; this patches them to fail open (memory degrades gracefully instead of taking you down)
-- 🐤 **End-to-end canary** — every 4 hours, a real `claude -p ping` walks the whole chain (CLI → hooks → auth → API); failures trigger auto-repair first, then a Windows toast + desktop alert file
-- 💾 **Daily asset backup** — transcripts, memory DB, skills, and settings mirrored to OneDrive (credentials always excluded)
-- 🗂️ **Sidebar index restore** — two ways to get your Desktop conversation list back after a reinstall
+- **Fail-open guard**: the claude-mem plugin's synchronous hooks exit with code 2 when the plugin is broken, which Claude Code interprets as "block this operation". The guard patches them so a broken memory plugin degrades to no memory instead of no tool.
+- **End-to-end canary**: every 4 hours a real `claude -p ping` runs through the full chain (CLI, hooks, auth, API). If it fails, the canary runs the guard and retries before alerting. Only an unrecoverable failure produces a Windows toast and a `CLAUDE-ALERT.txt` on the desktop.
+- **Daily backup**: transcripts, memory DB, skills and settings mirrored to OneDrive. Credential files are always excluded.
+- **Index restore**: two ways to get the Desktop conversation list back after a reinstall.
 
-中文版說明：[README.zh-TW.md](README.zh-TW.md) · The first-hand incident docs in `docs/` are in Traditional Chinese; the scripts' logic is language-neutral and all commands are shown below.
+中文版說明：[README.zh-TW.md](README.zh-TW.md). The first-hand incident docs in `docs/` are in Traditional Chinese; the scripts work regardless of language and every command you need is shown below.
 
 ---
 
 ## What happened
 
-One morning, Claude Desktop refused to launch. Falling back to the CLI, every prompt came back with:
+One morning Claude Desktop refused to launch. Falling back to the CLI, every prompt came back with:
 
 ```
 UserPromptSubmit operation blocked by hook:
 claude-mem worker unreachable for 44 consecutive hooks.
 ```
 
-Three failures had stacked on top of each other:
+Three separate failures had stacked:
 
-1. **Zombie socket** — the memory plugin's worker process died, but the `chroma-mcp.exe` child it had spawned inherited the listening socket, wedging port 37777 in `LISTENING` while refusing connections. Every new worker saw "port already in use" and refused to start.
-2. **Fail-closed hook design** — the plugin's synchronous hooks `exit 2` on failure, which Claude Code interprets as "block this operation". The failure counter lives **on disk**, so it never resets while the worker is down → every prompt is blocked indefinitely.
-3. **The cost of reinstalling** — reinstalling Desktop fixed the app but wiped the sidebar conversation index (the index and the transcripts are stored separately).
+1. **A zombie socket.** The memory plugin's worker process died, but a `chroma-mcp.exe` child it had spawned inherited the listening socket. Port 37777 stayed in `LISTENING` while refusing connections, so every new worker saw "port already in use" and gave up.
+2. **Fail-closed hooks.** The plugin's synchronous hooks exit 2 on failure, and the failure counter lives on disk. While the worker is down the counter never resets, so every prompt is blocked indefinitely.
+3. **The reinstall tax.** Reinstalling Desktop fixed the app and wiped the sidebar conversation index, because the index and the transcripts are stored separately.
 
-Decompiling `worker-service.cjs` revealed the hook actually has **two** blocking paths:
+Decompiling `worker-service.cjs` showed the hook has two distinct blocking paths, which matters for the fix:
 
 | Path | Trigger | Behavior |
 |---|---|---|
-| A | Worker unreachable, cumulative failures reach threshold (default 3) | Counter persists on disk — **permanent lockout** until the worker recovers |
-| B | Any non-network exception (update bug, DB corruption, auth 4xx) | **Blocks on the first occurrence**, completely ignores the threshold |
+| A | Worker unreachable, failures reach a threshold (default 3) | Counter persists on disk, so the lockout is permanent until the worker recovers |
+| B | Any non-network exception (update bug, DB corruption, auth 4xx) | Blocks on the first occurrence and ignores the threshold entirely |
 
-Raising the threshold alone cannot stop path B — hence the hook-level fail-open patch.
+Raising the threshold only helps with path A. That is why the guard patches the hooks themselves.
 
 Full story: [docs/INCIDENT-worker-blocked-2026-08-12.md](docs/INCIDENT-worker-blocked-2026-08-12.md) ·
 Full solution: [docs/SOLUTION-desktop-resilience-2026-08-12.md](docs/SOLUTION-desktop-resilience-2026-08-12.md) (both in Traditional Chinese)
 
-## Architecture: protect → detect → repair → back up → restore
+## How the pieces fit
 
 ```
 ┌──────────────────────────────────────────────────────────────┐
@@ -55,19 +55,19 @@ Full solution: [docs/SOLUTION-desktop-resilience-2026-08-12.md](docs/SOLUTION-de
 │  L6 scan for sync hooks from other plugins (report-only)     │
 ├──────────────────────────────────────────────────────────────┤
 │  ClaudeCode-Canary (every 4 hours)   Canary-ClaudeCode.ps1   │
-│  claude -p ping through the full chain → on failure, run     │
-│  Guard and retry → still failing: Windows toast +            │
-│  CLAUDE-ALERT.txt on the desktop (auto-removed on recovery)  │
+│  claude -p ping through the full chain. On failure: run      │
+│  Guard, retry. Still failing: Windows toast +                │
+│  CLAUDE-ALERT.txt on the desktop, auto-removed on recovery   │
 ├──────────────────────────────────────────────────────────────┤
 │  ClaudeCode-Backup (daily)          Backup-ClaudeAssets.ps1  │
-│  transcripts / memory DB / skills / settings → OneDrive      │
-│  mirror; credentials are always excluded                     │
+│  transcripts / memory DB / skills / settings mirrored to     │
+│  OneDrive. Credentials never leave the machine               │
 └──────────────────────────────────────────────────────────────┘
 ```
 
 ## Install
 
-Prerequisites: Windows 10/11, PowerShell 5.1+, the [Claude Code](https://claude.com/claude-code) CLI, and (optionally) the [claude-mem](https://github.com/thedotmack/claude-mem) plugin.
+You need Windows 10/11, PowerShell 5.1+, the [Claude Code](https://claude.com/claude-code) CLI, and optionally the [claude-mem](https://github.com/thedotmack/claude-mem) plugin.
 
 ```powershell
 git clone https://github.com/Vincentsadventure/claude-code-resilience-kit.git
@@ -75,29 +75,26 @@ cd claude-code-resilience-kit
 powershell -ExecutionPolicy Bypass -File .\Install-Tasks.ps1
 ```
 
-`Install-Tasks.ps1` will:
-1. Copy the scripts into `%USERPROFILE%\.claude-mem\` and `%USERPROFILE%\.claude\scripts\`
-2. Register three Windows scheduled tasks (Guard hourly, Canary every 4 hours, Backup daily at 12:30)
-3. Run Guard once immediately to apply the initial protection
+The installer copies the scripts into `%USERPROFILE%\.claude-mem\` and `%USERPROFILE%\.claude\scripts\`, registers the three scheduled tasks (Guard hourly, Canary every 4 hours, Backup daily at 12:30), and runs Guard once so you are protected immediately.
 
-Health check any time (read-only, changes nothing):
+To check the state of everything without changing anything:
 
 ```powershell
 powershell -File "$env:USERPROFILE\.claude-mem\Guard-ClaudeMem.ps1" -Verify
 ```
 
-## Restoring the conversation list after a Desktop reinstall
+## Restoring the conversation list after a reinstall
 
 ```powershell
-# Preferred: byte-exact restore from the L5 backup (titles included). Run with Desktop closed.
+# Preferred: byte-exact restore from the hourly backup, titles included.
+# Run with Desktop closed.
 powershell -File "$env:USERPROFILE\.claude\scripts\restore-desktop-index-from-backup.ps1"
 
-# Fallback: rebuild the index from transcripts when no backup survived
+# Fallback when no backup survived: rebuild the index from transcripts
 powershell -File "$env:USERPROFILE\.claude\scripts\restore-desktop-sessions.ps1" -Apply
 ```
 
-> Desktop curates its index while running (keeps ~3 weeks, regenerates titles) — that's normal behavior.
-> Your conversation **content** always lives in `~/.claude/projects/` and survives any reinstall.
+Note that Desktop curates its own index while running: it keeps roughly three weeks of sessions and regenerates titles. That is normal. Your conversation content always lives in `~/.claude/projects/` and survives any reinstall.
 
 ## Verified environment
 
@@ -108,12 +105,12 @@ powershell -File "$env:USERPROFILE\.claude\scripts\restore-desktop-sessions.ps1"
 | claude-mem | 13.12.0–13.15.0 |
 | PowerShell | 5.1 (scheduled tasks) + 7.x (interactive) |
 
-## Honest limits
+## Limitations
 
-- After a plugin update, the L2 patch has a gap of up to 1 hour (the watchdog cycle); L1 is unaffected by updates
-- Sync hooks from *other* plugins are reported, never auto-patched — someone else's blocking may be by design (L6)
-- Anthropic service outages, account issues, and bugs in the Desktop updater itself are beyond local protection
-- Scripts assume default install paths; adjust the variables at the top of each script for custom setups
+- After a plugin update there is a gap of up to one hour before the hook patch is reapplied (the watchdog cycle). The threshold setting is unaffected by updates.
+- Sync hooks from other plugins are reported but never auto-patched. Someone else's blocking hook may be blocking on purpose.
+- Anthropic service outages, account problems, and bugs in the Desktop updater itself are beyond what local tooling can protect against.
+- The scripts assume default install paths. For custom setups, adjust the variables at the top of each script.
 
 ## License
 

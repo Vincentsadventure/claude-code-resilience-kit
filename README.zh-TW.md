@@ -1,17 +1,17 @@
 # Claude Code Resilience Kit（韌性工具包）
 
-**當 AI 助手成為關鍵基礎設施，就要用基礎設施的標準對待它。**
+AI 助手一旦進了你的日常 pipeline，它就是基礎設施，不管你原本有沒有這樣打算。
 
 English version: [README.md](README.md)
 
 ![incident comic](assets/claude-incident-comic-zh.png)
 
-源自一次真實事件（2026-08-12）：記憶外掛故障，靜默地**擋下 Claude Code / Claude Desktop 的每一個 prompt**，而「解法」（重裝）又清空了桌面版的對話索引。這套工具包確保兩者都不會再發生。
+這套工具來自一個真實的早上（2026-08-12）：Claude Desktop 打不開，CLI 的每個 prompt 都被記憶外掛擋下，最後救回 app 的重裝又清掉了對話索引。以下是我現在跑的配置，讓這些事不會發生第二次：
 
-- 🛡️ **Fail-open guard** — claude-mem 外掛的同步 hook 失敗時會 `exit 2` 擋下所有 prompt；修補為 fail-open（記憶功能優雅降級，而不是拖垮整個工具）
-- 🐤 **端到端 canary** — 每 4 小時真實跑一次 `claude -p ping`，走完 CLI → hooks → auth → API 整條鏈；失敗先自動修復，救不回才發 Windows 通知＋桌面警示檔
-- 💾 **每日資產備份** — transcripts、記憶資料庫、skills、設定鏡像到 OneDrive（憑證一律排除）
-- 🗂️ **側欄索引還原** — 重裝後找回 Desktop 對話列表的兩種方式
+- **Fail-open guard**：claude-mem 外掛的同步 hook 失敗時會 `exit 2`，Claude Code 把它解讀為「阻擋操作」。修補後，外掛壞掉只會讓記憶功能降級，不會拖垮整個工具。
+- **端到端 canary**：每 4 小時真實跑一次 `claude -p ping`，走完 CLI、hooks、auth、API 整條鏈。失敗先自動修復再重試，救不回才發 Windows 通知和桌面警示檔。
+- **每日備份**：transcripts、記憶資料庫、skills、設定鏡像到 OneDrive，憑證檔一律排除。
+- **索引還原**：重裝後找回 Desktop 對話列表的兩種方式。
 
 ---
 
@@ -104,7 +104,7 @@ powershell -File "$env:USERPROFILE\.claude\scripts\restore-desktop-sessions.ps1"
 | claude-mem | 13.12.0–13.15.0 |
 | PowerShell | 5.1（排程）+ 7.x（互動） |
 
-## 誠實的邊界
+## 已知限制
 
 - L2 修補在外掛更新後有最長 1 小時的空窗（watchdog 週期）；L1 不受更新影響
 - 其他外掛的同步 hook 只「回報」不自動修補——別人的阻擋可能是刻意設計（L6）
